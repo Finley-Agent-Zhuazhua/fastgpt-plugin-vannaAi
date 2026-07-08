@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { askQuestion, generateSql, runSql, type FetchLike, type HttpResponseLike, type ResolveHostnameLike } from "./operations";
-import { askQuestionInputSchema, generateSqlInputSchema, runSqlInputSchema, type VannaSecrets } from "./schemas";
+import { askQuestion, generateSql, runSql, type FetchLike, type HttpResponseLike, type ResolveHostnameLike } from "../src/operations";
+import { askQuestionInputSchema, generateSqlInputSchema, runSqlInputSchema, type VannaSecrets } from "../src/schemas";
 
 class FakeHeaders {
   get(_name: string): string | null {
@@ -21,9 +21,24 @@ class FakeResponse implements HttpResponseLike {
 const secrets: VannaSecrets = { baseUrl: "https://vanna.example.com", apiKey: "test-key" };
 const publicResolver: ResolveHostnameLike = async () => ["93.184.216.34"];
 
-function queueFetch(responses: FakeResponse[], calls: Array<{ url: string; body: Record<string, unknown>; headers: Record<string, string> }> = []): FetchLike {
+type FetchCall = {
+  url: string;
+  body: Record<string, unknown>;
+  headers: Record<string, string>;
+  pinnedAddress?: string;
+  pinnedAddressFamily?: 4 | 6;
+};
+
+function queueFetch(responses: FakeResponse[], calls: FetchCall[] = []): FetchLike {
   return async (url, init) => {
-    calls.push({ url, body: JSON.parse(init.body) as Record<string, unknown>, headers: init.headers });
+    const pinning = init as typeof init & { pinnedAddress?: string; pinnedAddressFamily?: 4 | 6 };
+    calls.push({
+      url,
+      body: JSON.parse(init.body) as Record<string, unknown>,
+      headers: init.headers,
+      pinnedAddress: pinning.pinnedAddress,
+      pinnedAddressFamily: pinning.pinnedAddressFamily,
+    });
     const response = responses.shift();
     if (!response) throw new Error(`Unexpected URL: ${url}`);
     return response;
@@ -32,7 +47,7 @@ function queueFetch(responses: FakeResponse[], calls: Array<{ url: string; body:
 
 describe("Vanna.AI operations", () => {
   it("generates SQL with bearer auth and ignores unsafe extra payload keys", async () => {
-    const calls: Array<{ url: string; body: Record<string, unknown>; headers: Record<string, string> }> = [];
+    const calls: FetchCall[] = [];
     const result = await generateSql(
       generateSqlInputSchema.parse({
         question: "total revenue by month",
@@ -53,6 +68,31 @@ describe("Vanna.AI operations", () => {
     expect(calls[0]?.body).toMatchObject({ question: "total revenue by month", database: "analytics" });
     expect(calls[0]?.body.endpoint).toBeUndefined();
     expect(calls[0]?.body.token).toBeUndefined();
+  });
+
+  it("passes the validated Vanna DNS address to the fetch layer for connection pinning", async () => {
+    const calls: FetchCall[] = [];
+    await generateSql(generateSqlInputSchema.parse({ question: "total revenue" }), secrets, {
+      fetch: queueFetch([new FakeResponse("https://vanna.example.com/api/v0/generate_sql", 200, { sql: "select 1" })], calls),
+      resolveHostname: publicResolver,
+    });
+
+    expect(calls[0]).toMatchObject({
+      url: "https://vanna.example.com/api/v0/generate_sql",
+      pinnedAddress: "93.184.216.34",
+      pinnedAddressFamily: 4,
+    });
+  });
+
+  it("blocks hostnames if any resolved Vanna address is private before fetching", async () => {
+    const calls: FetchCall[] = [];
+    await expect(
+      generateSql(generateSqlInputSchema.parse({ question: "anything" }), secrets, {
+        fetch: queueFetch([], calls),
+        resolveHostname: async () => ["93.184.216.34", "127.0.0.1"],
+      }),
+    ).rejects.toThrow(/Blocked non-public Vanna address/);
+    expect(calls).toEqual([]);
   });
 
   it("runs SQL and normalizes object rows", async () => {
@@ -76,7 +116,7 @@ describe("Vanna.AI operations", () => {
   });
 
   it("can generate and execute SQL in one askQuestion flow", async () => {
-    const calls: Array<{ url: string; body: Record<string, unknown>; headers: Record<string, string> }> = [];
+    const calls: FetchCall[] = [];
     const result = await askQuestion(
       askQuestionInputSchema.parse({ question: "top customers", executeSql: true }),
       secrets,

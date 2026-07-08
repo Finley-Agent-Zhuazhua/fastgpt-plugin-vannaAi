@@ -1,5 +1,8 @@
 import { lookup } from "node:dns/promises";
+import * as http from "node:http";
+import * as https from "node:https";
 import net from "node:net";
+import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
 import type {
   AskQuestionInput,
   AskQuestionOutput,
@@ -40,6 +43,8 @@ export interface FetchInitLike {
   body: string;
   redirect: "manual";
   signal?: AbortSignal;
+  pinnedAddress: string;
+  pinnedAddressFamily: 4 | 6;
 }
 
 export type FetchLike = (url: string, init: FetchInitLike) => Promise<HttpResponseLike>;
@@ -54,6 +59,12 @@ interface RequestOptions {
   secrets: VannaSecrets | undefined;
   timeoutMs: number | null | undefined;
   extraPayload?: Record<string, unknown> | null | undefined;
+}
+
+interface SafeBaseUrl {
+  url: URL;
+  address: string;
+  family: 4 | 6;
 }
 
 export async function generateSql(
@@ -132,7 +143,7 @@ async function postVannaJson(
 ): Promise<{ endpoint: string; body: Record<string, unknown> }> {
   const secrets = requireSecrets(options.secrets);
   const baseUrl = await resolveSafeBaseUrl(secrets.baseUrl, deps.resolveHostname ?? defaultResolveHostname);
-  const endpoint = new URL(path, baseUrl).toString();
+  const endpoint = new URL(path, baseUrl.url).toString();
   const fetcher = deps.fetch ?? defaultFetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -150,6 +161,8 @@ async function postVannaJson(
       body: JSON.stringify({ ...sanitizeExtraPayload(options.extraPayload), ...payload }),
       redirect: "manual",
       signal: controller.signal,
+      pinnedAddress: baseUrl.address,
+      pinnedAddressFamily: baseUrl.family,
     });
     if (response.status >= 300 && response.status < 400) {
       throw new Error(`Vanna endpoint returned redirect status ${response.status}; redirects are not followed.`);
@@ -172,7 +185,81 @@ function requireSecrets(secrets: VannaSecrets | undefined): VannaSecrets {
 }
 
 async function defaultFetch(url: string, init: FetchInitLike): Promise<HttpResponseLike> {
-  return fetch(url, init);
+  return new Promise((resolve, reject) => {
+    const parsedUrl = new URL(url);
+    const transport = parsedUrl.protocol === "http:" ? http : https;
+    const requestOptions: http.RequestOptions = {
+      method: init.method,
+      headers: init.headers,
+      lookup: createPinnedLookup(init.pinnedAddress, init.pinnedAddressFamily),
+      signal: init.signal,
+    };
+
+    if (parsedUrl.protocol === "https:" && net.isIP(stripIpv6Brackets(parsedUrl.hostname)) === 0) {
+      (requestOptions as https.RequestOptions).servername = parsedUrl.hostname;
+    }
+
+    const request = transport.request(parsedUrl, requestOptions, (response) => {
+      resolve(new NodeHttpResponse(url, response));
+    });
+    request.on("error", reject);
+    request.write(init.body);
+    request.end();
+  });
+}
+
+class NodeHeaders implements HeadersLike {
+  constructor(private readonly headers: IncomingHttpHeaders) {}
+
+  get(name: string): string | null {
+    const value = this.headers[name.toLowerCase()];
+    if (Array.isArray(value)) return value.join(", ");
+    if (value === undefined) return null;
+    return String(value);
+  }
+}
+
+class NodeHttpResponse implements HttpResponseLike {
+  readonly status: number;
+  readonly headers: HeadersLike;
+
+  constructor(
+    readonly url: string,
+    private readonly response: IncomingMessage,
+  ) {
+    this.status = response.statusCode ?? 0;
+    this.headers = new NodeHeaders(response.headers);
+  }
+
+  async text(): Promise<string> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of this.response) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  }
+}
+
+function createPinnedLookup(address: string, family: 4 | 6): NonNullable<http.RequestOptions["lookup"]> {
+  type PinnedLookupCallback = (
+    error: NodeJS.ErrnoException | null,
+    address: string | Array<{ address: string; family: number }>,
+    family?: number,
+  ) => void;
+
+  return ((_hostname: string, options: unknown, callback?: unknown) => {
+    const cb = (typeof options === "function" ? options : callback) as PinnedLookupCallback | undefined;
+    if (!cb) {
+      throw new Error("Pinned DNS lookup callback was not provided.");
+    }
+
+    const wantsAll = typeof options === "object" && options !== null && "all" in options && Boolean((options as { all?: boolean }).all);
+    if (wantsAll) {
+      cb(null, [{ address, family }]);
+      return;
+    }
+    cb(null, address, family);
+  }) as NonNullable<http.RequestOptions["lookup"]>;
 }
 
 async function defaultResolveHostname(hostname: string): Promise<string[]> {
@@ -180,7 +267,7 @@ async function defaultResolveHostname(hostname: string): Promise<string[]> {
   return addresses.map((entry) => entry.address);
 }
 
-async function resolveSafeBaseUrl(baseUrlValue: string, resolveHostname: ResolveHostnameLike): Promise<URL> {
+async function resolveSafeBaseUrl(baseUrlValue: string, resolveHostname: ResolveHostnameLike): Promise<SafeBaseUrl> {
   const baseUrl = new URL(baseUrlValue);
   if (baseUrl.protocol !== "https:") {
     throw new Error("Vanna baseUrl must use https.");
@@ -192,26 +279,44 @@ async function resolveSafeBaseUrl(baseUrlValue: string, resolveHostname: Resolve
   if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local") || hostname.endsWith(".internal")) {
     throw new Error(`Blocked non-public Vanna host: ${hostname}`);
   }
-  const addresses = net.isIP(hostname) ? [hostname] : await resolveHostname(hostname);
+  const hostnameAddress = stripIpv6Brackets(hostname);
+  const addresses = net.isIP(hostnameAddress) ? [hostnameAddress] : await resolveHostname(hostname);
   if (addresses.length === 0) {
     throw new Error(`Vanna host did not resolve: ${hostname}`);
   }
+  let selectedAddress: string | undefined;
+  let selectedFamily: 4 | 6 | undefined;
   for (const address of addresses) {
     if (!isPublicIp(address)) {
       throw new Error(`Blocked non-public Vanna address for ${hostname}: ${address}`);
     }
+    selectedAddress ??= stripIpv6Brackets(address);
+    selectedFamily ??= getIpAddressFamily(address);
+  }
+  if (!selectedAddress || !selectedFamily) {
+    throw new Error(`Vanna host did not resolve to a valid IP address: ${hostname}`);
   }
   baseUrl.pathname = baseUrl.pathname.endsWith("/") ? baseUrl.pathname : `${baseUrl.pathname}/`;
   baseUrl.search = "";
   baseUrl.hash = "";
-  return baseUrl;
+  return { url: baseUrl, address: selectedAddress, family: selectedFamily };
 }
 
 function isPublicIp(address: string): boolean {
-  const version = net.isIP(address);
-  if (version === 4) return isPublicIpv4(address);
-  if (version === 6) return isPublicIpv6(address);
+  const normalizedAddress = stripIpv6Brackets(address);
+  const version = net.isIP(normalizedAddress);
+  if (version === 4) return isPublicIpv4(normalizedAddress);
+  if (version === 6) return isPublicIpv6(normalizedAddress);
   return false;
+}
+
+function getIpAddressFamily(address: string): 4 | 6 | undefined {
+  const version = net.isIP(stripIpv6Brackets(address));
+  return version === 4 || version === 6 ? version : undefined;
+}
+
+function stripIpv6Brackets(value: string): string {
+  return value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value;
 }
 
 function isPublicIpv4(address: string): boolean {

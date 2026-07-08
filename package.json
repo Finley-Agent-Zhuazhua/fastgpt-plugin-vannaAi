@@ -9,7 +9,7 @@
     "build:dev": "npx @fastgpt-plugin/cli build",
     "check": "npx @fastgpt-plugin/cli check",
     "pack": "npx @fastgpt-plugin/cli pack",
-    "test": "vitest run",
+    "test": "vitest run --config vitest.config.ts",
     "type-check": "tsc --noEmit"
   },
   "packageManager": "pnpm@10.28.2",
